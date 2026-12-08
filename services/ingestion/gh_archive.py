@@ -20,7 +20,10 @@ def _read_hour(
     path: Path,
     interactions: dict[tuple[str, str, str], datetime],
     metadata: dict[str, dict[str, Any]],
-) -> None:
+) -> int:
+    """Merge one hour and return the number of malformed candidate events skipped."""
+    total_candidate_events = 0
+    skipped_malformed = 0
     try:
         with gzip.open(path, "rb") as stream:
             if not stream.peek(1):
@@ -29,13 +32,22 @@ def _read_hour(
                 event = json.loads(line)
                 kind = event["type"]
                 if kind in ("WatchEvent", "ForkEvent"):
-                    actor_id = event["actor"]["id"]
-                    if actor_id is None:
-                        raise ValueError("missing actor id")
-                    key = (str(actor_id), event["repo"]["name"], kind)
-                    timestamp = datetime.fromisoformat(event["created_at"])
+                    total_candidate_events += 1
+                    created_at = event.get("created_at")
+                    if created_at is None or created_at == "":
+                        skipped_malformed += 1
+                        continue
+                    timestamp = datetime.fromisoformat(created_at)
                     if timestamp.tzinfo is None:
                         raise ValueError("expected a timezone-aware created_at")
+                    actor = event.get("actor")
+                    repo = event.get("repo")
+                    actor_id = actor.get("id") if isinstance(actor, dict) else None
+                    name = repo.get("name") if isinstance(repo, dict) else None
+                    if actor_id in (None, "") or not isinstance(name, str) or "/" not in name:
+                        skipped_malformed += 1
+                        continue
+                    key = (str(actor_id), name, kind)
                     timestamp = timestamp.astimezone(UTC)
                     if key not in interactions or timestamp < interactions[key]:
                         interactions[key] = timestamp
@@ -62,6 +74,14 @@ def _read_hour(
                         row["stars_count"] = repo["stargazers_count"]
     except (EOFError, OSError, zlib.error, ValueError, KeyError, TypeError) as exc:
         raise RuntimeError(f"Invalid GH Archive file {path.name}: {exc}") from exc
+    if total_candidate_events and skipped_malformed / total_candidate_events > 0.05:
+        raise RuntimeError(
+            f"Malformed event rate exceeds 5% in {path.name}: "
+            f"total_candidate_events={total_candidate_events}, "
+            f"valid_events={total_candidate_events - skipped_malformed}, "
+            f"skipped_malformed={skipped_malformed}"
+        )
+    return skipped_malformed
 
 
 def _write_parquet(frame: pd.DataFrame, path: Path) -> None:
@@ -90,6 +110,7 @@ def fetch_gh_archive_hours(
     cache_dir.mkdir(parents=True, exist_ok=True)
     interactions: dict[tuple[str, str, str], datetime] = {}
     metadata: dict[str, dict[str, Any]] = {}
+    skipped_malformed = 0
     session = nullcontext(client) if client is not None else httpx.Client(timeout=60)
     with session as http:
         for offset in range(num_hours):
@@ -97,7 +118,7 @@ def fetch_gh_archive_hours(
             name = f"{hour:%Y-%m-%d}-{hour.hour}.json.gz"
             cached = cache_dir / name
             if cached.is_file():
-                _read_hour(cached, interactions, metadata)
+                skipped_malformed += _read_hour(cached, interactions, metadata)
                 continue
             url = f"https://data.gharchive.org/{name}"
             with TemporaryDirectory(dir=cache_dir) as staging:
@@ -110,12 +131,14 @@ def fetch_gh_archive_hours(
                                 dest.write(chunk)
                 except httpx.HTTPError as exc:
                     raise RuntimeError(f"Failed to download {url}: {exc}") from exc
-                _read_hour(temp, interactions, metadata)
+                skipped_malformed += _read_hour(temp, interactions, metadata)
                 temp.replace(cached)
 
     if not interactions:
         raise RuntimeError(
-            "No WatchEvent or ForkEvent interactions in the requested GH Archive hours"
+            "No WatchEvent or ForkEvent interactions in the requested GH Archive hours: "
+            f"total_candidate_events={skipped_malformed}, valid_events=0, "
+            f"skipped_malformed={skipped_malformed}"
         )
     frame = pd.DataFrame.from_records(
         [(*key, timestamp) for key, timestamp in interactions.items()],
@@ -133,6 +156,7 @@ def fetch_gh_archive_hours(
         repos["stars_count"] = pd.Series(dtype="int64")
     RepoMetadataSchema.validate(repos)
     _write_parquet(repos, metadata_path or cache_dir / "repos.parquet")
+    frame.attrs["skipped_malformed"] = skipped_malformed
     return frame
 
 
@@ -175,7 +199,10 @@ def main(argv: list[str] | None = None) -> None:
             raise RuntimeError("No interactions meet the minimum user and repo activity thresholds")
         _write_parquet(active, args.out_dir / "interactions.parquet")
         metadata_path.replace(args.out_dir / "repos.parquet")
-    print(f"Wrote {len(active)} interactions to {args.out_dir}")
+    print(
+        f"Wrote {len(active)} interactions to {args.out_dir} "
+        f"(skipped_malformed={frame.attrs['skipped_malformed']})"
+    )
 
 
 if __name__ == "__main__":

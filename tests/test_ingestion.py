@@ -27,6 +27,90 @@ def archive(*events):
     return gzip.compress("\n".join(json.dumps(row) for row in events).encode())
 
 
+def test_cli_keeps_100_interactions_with_one_redacted_repo(tmp_path, capsys):
+    valid = [event("WatchEvent", 1) | {"actor": {"id": i}} for i in range(100)]
+    redacted = event("ForkEvent", 1) | {"repo": {"id": 17}}
+    (tmp_path / "2026-12-07-0.json.gz").write_bytes(archive(redacted, *valid))
+    output = tmp_path / "processed"
+    main(
+        [
+            "--start",
+            START.isoformat(),
+            "--hours",
+            "1",
+            "--cache-dir",
+            str(tmp_path),
+            "--out-dir",
+            str(output),
+        ]
+    )
+    frame = pd.read_parquet(output / "interactions.parquet")
+    assert len(frame) == 100
+    assert set(frame.user_id) == {str(i) for i in range(100)}
+    summary = capsys.readouterr().out
+    assert "100 interactions" in summary
+    assert "skipped_malformed=1" in summary
+
+
+def test_drop_rate_is_per_hour_and_only_counts_candidate_events(tmp_path):
+    valid = event("WatchEvent", 0)
+    redacted = valid | {"repo": {"id": 17}}
+    (tmp_path / "2026-12-07-0.json.gz").write_bytes(archive(*[valid] * 100))
+    body = archive(*[event("PushEvent", 0)] * 100, *[valid] * 18, redacted)
+    with (
+        httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, content=body))
+        ) as client,
+        pytest.raises(RuntimeError) as error,
+    ):
+        fetch_gh_archive_hours(START, 2, tmp_path, client)
+    message = str(error.value)
+    for detail in (
+        "2026-12-07-1.json.gz",
+        "total_candidate_events=19",
+        "valid_events=18",
+        "skipped_malformed=1",
+    ):
+        assert detail in message
+    assert not (tmp_path / "2026-12-07-1.json.gz").exists()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"actor": {}},
+        {"actor": None},
+        {"repo": None},
+        {"repo": {"name": ""}},
+        {"repo": {"name": "redacted"}},
+        {"created_at": None},
+    ],
+)
+def test_exactly_five_percent_malformed_is_allowed_before_dedup(tmp_path, fields):
+    valid = event("ForkEvent", 1)
+    body = archive(valid | fields, *[valid] * 19)
+    (tmp_path / "2026-12-07-0.json.gz").write_bytes(body)
+    result = fetch_gh_archive_hours(START, 1, tmp_path)
+    assert len(result) == 1
+
+
+@pytest.mark.parametrize(
+    "body,reason",
+    [
+        (gzip.compress(b"{"), "Invalid GH Archive file"),
+        (archive(event("WatchEvent", 1) | {"created_at": "2026-12-07T00:00:00"}), "timezone-aware"),
+        (
+            archive(event("PushEvent", 0)),
+            "total_candidate_events=0, valid_events=0, skipped_malformed=0",
+        ),
+    ],
+)
+def test_invalid_json_naive_time_and_zero_valid_window_still_raise(tmp_path, body, reason):
+    (tmp_path / "2026-12-07-0.json.gz").write_bytes(body)
+    with pytest.raises(RuntimeError, match=reason):
+        fetch_gh_archive_hours(START, 1, tmp_path)
+
+
 def test_fetch_deduplicates_validates_metadata_and_reuses_hourly_cache(tmp_path):
     source = {
         "full_name": "org/source",
