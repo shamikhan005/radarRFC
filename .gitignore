@@ -11,6 +11,8 @@ htmlcov/
 build/
 dist/
 mlruns/
+mlflow.db
+data/
 
 # Local configuration
 .env
