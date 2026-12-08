@@ -2,10 +2,10 @@
 name = "radarrfc"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
-dependencies = ["langgraph>=1.0,<2", "pydantic>=2.9,<3"]
+dependencies = ["docker>=7.0,<8", "langgraph>=1.0,<2", "pydantic>=2.9,<3"]
 
 [dependency-groups]
-dev = ["pytest", "ruff", "mypy"]
+dev = ["pytest", "ruff", "mypy", "types-docker"]
 
 [tool.ruff]
 line-length = 100
@@ -22,3 +22,4 @@ warn_unused_ignores = true
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = ["docker: integration tests requiring a live Docker daemon"]
