@@ -1,0 +1,24 @@
+[project]
+name = "radarrfc"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["pydantic>=2.9,<3"]
+
+[dependency-groups]
+dev = ["pytest", "ruff", "mypy"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint.per-file-ignores]
+# Preserve the supplied timestamp factory's timezone.utc spelling.
+"shared/schemas.py" = ["UP017"]
+
+[tool.mypy]
+mypy_path = "."
+strict = false
+warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
