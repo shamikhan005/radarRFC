@@ -50,15 +50,21 @@ class ItemCooccurrenceRecommender(PopularityRecommender):
         self.similarity.setdiag(0)
         self.similarity.eliminate_zeros()
 
+    def scores(self, user_id: str) -> dict[str, float]:
+        if user_id not in self.user_rows:
+            return {}
+        scores = self.matrix.getrow(self.user_rows[user_id]) @ self.similarity
+        return {
+            self.repos[col]: float(score)
+            for col, score in zip(scores.indices, scores.data, strict=True)
+        }
+
     def recommend(self, user_id: str, k: int) -> list[str]:
         if k <= 0 or user_id not in self.user_rows:
             return super().recommend(user_id, k)
-        scores = self.matrix.getrow(self.user_rows[user_id]) @ self.similarity
         seen = self.history[user_id]
         candidates = [
-            (float(score), self.repos[col])
-            for col, score in zip(scores.indices, scores.data, strict=True)
-            if self.repos[col] not in seen
+            (score, repo) for repo, score in self.scores(user_id).items() if repo not in seen
         ]
         candidates.sort(key=lambda pair: (-pair[0], pair[1]))
         ranked = [repo for _, repo in candidates[:k]]
