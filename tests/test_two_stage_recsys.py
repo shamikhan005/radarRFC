@@ -1,6 +1,7 @@
 import hashlib
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import mlflow
 import numpy as np
@@ -10,7 +11,7 @@ import torch
 
 from services.recsys.features import FEATURE_NAMES, FeatureBuilder
 from services.recsys.ranker import TwoStageRecommender
-from services.recsys.train import main, promote
+from services.recsys.train import evaluate, main, promote
 from services.recsys.two_tower import TwoTowerModel
 from shared.schemas import FeatureAttribution
 
@@ -103,14 +104,103 @@ def test_features_use_only_cutoff_and_survive_reload(graph, tmp_path):
     assert "latervocabulary" not in dated.vectorizer.vocabulary_
 
 
+@pytest.mark.filterwarnings("error::lightgbm.basic.LGBMDeprecationWarning")
+def test_ranker_uses_base_for_groups_and_full_train_for_serving(graph, monkeypatch):
+    frame, repos = graph
+    # Give the last train timestamp and each holdout its own user and repository.
+    frame = frame.copy()
+    timestamps = frame.timestamp.unique()
+    for day, name in ((7, "rank"), (8, "val"), (9, "test")):
+        row = frame.index[frame.timestamp == timestamps[day]][0]
+        frame.loc[row, ["user_id", "repo_full_name"]] = [name, f"{name}/only"]
+    train = frame[frame.timestamp < timestamps[8]]
+    val = frame[frame.timestamp == timestamps[8]]
+    test = frame[frame.timestamp == timestamps[9]]
+    updates = pd.DataFrame(
+        {
+            "repo_full_name": "rank/only",
+            "timestamp": timestamps[7:],
+            "description": ["rankword", "valword", "testword"],
+        }
+    )
+    snapshots = pd.concat([repos.assign(timestamp=timestamps[0]), updates])
+    model = TwoStageRecommender()
+    groups = model._groups
+    group_windows = []
+
+    def record_groups(window, training):
+        group_windows.append((training, window.timestamp.min(), window.timestamp.max()))
+        assert model.features.train_end_ts == timestamps[5]
+        assert "rank" not in model.features.tower.users
+        assert "rank" not in model.popularity.history
+        return groups(window, training)
+
+    monkeypatch.setattr(model, "_groups", record_groups)
+    model.fit(train, val, snapshots)
+    assert group_windows == [
+        (True, timestamps[6], timestamps[7]),
+        (False, timestamps[8], timestamps[8]),
+    ]
+    features = model.features
+    assert (
+        features.train_end_ts == train.timestamp.max() < val.timestamp.min() < test.timestamp.min()
+    )
+    expected_history = train.groupby("user_id").repo_full_name.agg(set).to_dict()
+    assert (
+        model.history
+        == model.popularity.history
+        == features.cooccurrence.history
+        == expected_history
+    )
+    assert set(features.tower.users) == set(features.user_activity) == set(expected_history)
+    assert (
+        set(features.tower.repos) == set(model.popularity.popularity) == set(train.repo_full_name)
+    )
+    assert features.user_activity["rank"] == pytest.approx(np.log1p(1))
+    assert "rankword" in features.vectorizer.vocabulary_
+    assert {"valword", "testword"}.isdisjoint(features.vectorizer.vocabulary_)
+
+
+def test_stage2_receives_rrf_pool_with_all_cooccurrence_candidates(graph):
+    frame, _ = graph
+    model = TwoStageRecommender()
+    cooc = [f"cooc/{i:03}" for i in range(100)]
+    popular = [f"popular/{i:03}" for i in range(59)] + [cooc[-1]]
+    tower = [f"tower/{i:03}" for i in range(59)] + [cooc[-1]]
+    user = "audio0"
+    model.history = {user: set()}
+    model.popularity = Mock(history=model.history)
+    model.popularity.recommend.return_value = popular
+    model.features = Mock()
+    model.features.cooccurrence.recommend.return_value = cooc
+    model.features.tower.retrieve_top_k.return_value = [(r, 0.0) for r in tower]
+    model.features.transform.return_value = np.zeros((150, len(FEATURE_NAMES)))
+    model.booster = Mock()
+    model.booster.predict.return_value = np.zeros(150)
+    events = frame[frame.user_id == user]
+    evaluate(model, events.iloc[:8], events.iloc[[8]], events.iloc[[9]])
+    model.features.cooccurrence.recommend.assert_called_once_with(user, 100)
+    model.popularity.recommend.assert_called_once_with(user, 60)
+    model.features.tower.retrieve_top_k.assert_called_once_with(user, 60, set())
+    ranked_user, pool = model.features.transform.call_args.args
+    assert ranked_user == user
+    assert len(pool) == len(set(pool)) == 150
+    assert set(pool) == set(cooc + popular[:25] + tower[:25])
+    # Three low source ranks together beat any single rank-one hit under RRF.
+    assert pool[:4] == [cooc[-1], cooc[0], popular[0], tower[0]]
+    model.booster.predict.assert_called_once_with(
+        model.features.transform.return_value, num_threads=1
+    )
+
+
 def test_ranker_groups_attributions_and_atomic_checkpoint(graph, tmp_path, monkeypatch):
     frame, repos = graph
     train, val = frame.iloc[:252], frame.iloc[252:288]
-    model = TwoStageRecommender(retrieval_k=20)
+    model = TwoStageRecommender(retrieval_k=20, stage2_pool_size=25)
     with pytest.raises(ValueError, match="validation"):
         model.fit(train, train, repos)
     model.fit(train, val, repos)
-    assert model.features.train_end_ts == train.timestamp.unique()[4]
+    assert model.features.train_end_ts == train.timestamp.max()
     candidates = model.retrieve("audio0")
     assert candidates and set(candidates).isdisjoint(
         train[train.user_id == "audio0"].repo_full_name
@@ -129,6 +219,7 @@ def test_ranker_groups_attributions_and_atomic_checkpoint(graph, tmp_path, monke
     model.save(tmp_path)
     manifest = (tmp_path / "manifest.json").read_bytes()
     restored = TwoStageRecommender.load(tmp_path)
+    assert restored.stage2_pool_size == 25
     assert restored.retrieve("audio0") == candidates
     assert restored.rank_with_attributions("audio0", candidates) == ranked
 

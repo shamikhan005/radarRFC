@@ -16,10 +16,13 @@ from shared.schemas import FeatureAttribution
 
 
 class TwoStageRecommender:
-    def __init__(self, retrieval_k: int = 100, seed: int = 42):
+    def __init__(self, retrieval_k: int = 100, seed: int = 42, stage2_pool_size: int = 150):
         if retrieval_k <= 0:
             raise ValueError("retrieval_k must be positive")
+        if stage2_pool_size < retrieval_k:
+            raise ValueError("stage2_pool_size must accommodate all co-occurrence candidates")
         self.retrieval_k = retrieval_k
+        self.stage2_pool_size = stage2_pool_size
         self.seed = seed
         self.offline_metrics: dict[str, float] = {}
         self.split_cutoffs: dict[str, str] = {}
@@ -28,22 +31,34 @@ class TwoStageRecommender:
         self.popularity = PopularityRecommender()
 
     def retrieve(self, user_id: str) -> list[str]:
-        """Fuse source ranks with reciprocal rank fusion and stable ties."""
+        """Return an RRF-ordered pool with guaranteed co-occurrence coverage."""
         seen = self.history.get(user_id, set())
         base_seen = self.popularity.history.get(user_id, set())
-        k = self.retrieval_k
-        fetch = k + len(seen - base_seen)
-        sources = [
-            [r for r, _ in self.features.tower.retrieve_top_k(user_id, k, seen)],
-            self.features.cooccurrence.recommend(user_id, fetch),
-            self.popularity.recommend(user_id, fetch),
-        ]
+        # Validation groups exclude the full training history while retrieving from base.
+        extra_seen = len(seen - base_seen)
+        auxiliary_k = min(60, self.retrieval_k)
+        cooccurrence = [
+            repo
+            for repo in self.features.cooccurrence.recommend(user_id, self.retrieval_k + extra_seen)
+            if repo not in seen
+        ][: self.retrieval_k]
+        popular = [
+            repo
+            for repo in self.popularity.recommend(user_id, auxiliary_k + extra_seen)
+            if repo not in seen
+        ][:auxiliary_k]
+        tower = [repo for repo, _ in self.features.tower.retrieve_top_k(user_id, auxiliary_k, seen)]
         scores: dict[str, float] = {}
-        for source in sources:
-            available = [repo for repo in source if repo not in seen][:k]
-            for rank, repo in enumerate(available, start=1):
+        for source in (cooccurrence, popular, tower):
+            for rank, repo in enumerate(source, start=1):
                 scores[repo] = scores.get(repo, 0.0) + 1 / (60 + rank)
-        return sorted(scores, key=lambda repo: (-scores[repo], repo))
+        ordered = sorted(scores, key=lambda repo: (-scores[repo], repo))
+        selected = set(cooccurrence)
+        for repo in ordered:
+            if len(selected) == self.stage2_pool_size:
+                break
+            selected.add(repo)
+        return [repo for repo in ordered if repo in selected]
 
     def _groups(
         self, window: pd.DataFrame, training: bool
@@ -114,13 +129,18 @@ class TwoStageRecommender:
             x,
             y,
             group=groups,
-            eval_set=[(vx, vy)],
+            eval_X=vx,
+            eval_y=vy,
             eval_group=[vgroups],
             eval_at=[10],
             feature_name=list(FEATURE_NAMES),
             callbacks=[lgb.early_stopping(6, verbose=False)],
         )
         self.booster = ranker.booster_
+        # Freeze the learned ranker, then rebuild its serving inputs through train_end.
+        self.features = FeatureBuilder.fit(train, repos, train.timestamp.max(), self.seed)
+        self.popularity.fit(train)
+        self.history = self.popularity.history
         self.model_version = uuid4().hex
         self.offline_metrics = {}
         self.split_cutoffs = {
@@ -167,6 +187,7 @@ class TwoStageRecommender:
                 "model_version": self.model_version,
                 "generation": version,
                 "retrieval_k": self.retrieval_k,
+                "stage2_pool_size": self.stage2_pool_size,
                 "seed": self.seed,
                 "feature_names": list(FEATURE_NAMES),
                 "split_cutoffs": self.split_cutoffs,
@@ -191,7 +212,11 @@ class TwoStageRecommender:
         if manifest["feature_names"] != list(FEATURE_NAMES):
             raise ValueError("Incompatible feature schema in manifest")
         generation = artifact_dir / manifest["generation"]
-        model = cls(manifest["retrieval_k"], manifest["seed"])
+        model = cls(
+            manifest["retrieval_k"],
+            manifest["seed"],
+            manifest.get("stage2_pool_size", max(150, manifest["retrieval_k"])),
+        )
         model.features = FeatureBuilder.load(generation)
         model.booster = lgb.Booster(model_file=str(generation / "ranker.txt"))
         model.history, model.popularity = joblib.load(generation / "retrieval.joblib")

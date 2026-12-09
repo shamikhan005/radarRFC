@@ -108,7 +108,7 @@ def main(argv: list[str] | None = None) -> None:
         "--repos",
         type=Path,
         required=True,
-        help="Metadata snapshot as of training, or snapshots with a timestamp column",
+        help="Metadata known by train_base end, or dated snapshots with a timestamp column",
     )
     parser.add_argument("--tracking-uri", default="sqlite:///mlflow.db")
     parser.add_argument("--artifact-dir", type=Path, default=Path("data/artifacts/latest"))
@@ -150,6 +150,7 @@ def main(argv: list[str] | None = None) -> None:
             {
                 **params,
                 "retrieval_k": model.retrieval_k,
+                "stage2_pool_size": model.stage2_pool_size,
                 "seed": model.seed,
                 "embedding_dim": model.features.tower.embedding_dim,
                 "ranker_iterations": model.booster.current_iteration(),
