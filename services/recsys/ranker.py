@@ -2,6 +2,7 @@
 
 import json
 import shutil
+from itertools import chain
 from pathlib import Path
 from uuid import uuid4
 
@@ -164,11 +165,18 @@ class TwoStageRecommender:
         return ranked
 
     def _rank_features(
-        self, candidates: list[str], x: np.ndarray, top_k: int
+        self,
+        candidates: list[str],
+        x: np.ndarray,
+        top_k: int,
+        *,
+        prompt_bonus: np.ndarray | None = None,
     ) -> tuple[list[tuple[str, float, list[FeatureAttribution]]], np.ndarray]:
         if not candidates:
             return [], x
         scores = np.asarray(self.booster.predict(x, raw_score=True, num_threads=1))
+        if prompt_bonus is not None:
+            scores = scores + prompt_bonus
         order = np.argsort(-scores, kind="stable")[:top_k]
         contributions = np.asarray(self.booster.predict(x[order], pred_contrib=True, num_threads=1))
         result = []
@@ -178,28 +186,68 @@ class TwoStageRecommender:
                 FeatureAttribution(feature=FEATURE_NAMES[j], contribution=float(row[j]))
                 for j in np.argsort(-abs(row[:-1]), kind="stable")[:5]
             ]
+            if prompt_bonus is not None and prompt_bonus[i] > 0:
+                attrs.append(
+                    FeatureAttribution(
+                        feature="prompt_relevance_boost", contribution=float(prompt_bonus[i])
+                    )
+                )
             result.append((candidates[i], float(scores[i]), attrs))
         return result, x[order]
 
     def rank_candidates_for_request(
         self, request: RecommendRequest
     ) -> tuple[list[CandidateItem], np.ndarray]:
-        pool = self.retrieve(request.user_id)
-        # Older artifacts have only a binary license feature, not the original identifier.
-        metadata = (
-            self.features.catalog.reindex(index=pool, columns=["description", "license_name"])
-            .fillna("")
-            .to_dict("index")
+        profile = request.repo_profile
+        catalog = self.features.catalog.reindex(
+            columns=["language", "license_name", "description", "stars_count"]
         )
-        allowed = set(request.repo_profile.allowed_licenses)
-        pool = [
-            repo
-            for repo in pool
-            if not metadata[repo]["license_name"] or metadata[repo]["license_name"] in allowed
-        ]
-        query_text = f"{request.prompt} {' '.join(request.repo_profile.dependencies)}".strip()
+        eligible = set(catalog.index)
+        if profile.python_version.strip():
+            python_repos = set(catalog.index[catalog.language == "Python"])
+            if len(python_repos) >= request.top_k:
+                eligible = python_repos
+        seen = self.history.get(request.user_id, set())
+        eligible.difference_update(seen)
+        allowed = {name.strip().casefold() for name in profile.allowed_licenses if name.strip()}
+        licenses = catalog.license_name.fillna("").str.strip().str.casefold()
+        licensed = eligible.intersection(catalog.index[licenses.isin(allowed)])
+        if len(licensed) >= request.top_k:
+            eligible = licensed
+        else:
+            # Prefer unknown licenses to known mismatches when relaxing the license filter.
+            with_unknown = licensed.union(eligible.intersection(catalog.index[licenses == ""]))
+            if len(with_unknown) >= request.top_k:
+                eligible = with_unknown
+
+        starred = eligible.intersection(catalog.index[catalog.stars_count >= 5])
+        if len(starred) >= request.top_k:
+            eligible = starred
+
+        pool = [repo for repo in self.retrieve(request.user_id) if repo in eligible]
+        prompt = request.prompt.strip()
+        if prompt:
+            matches = self.features.retrieve_by_query(prompt, allowed_repos=eligible)
+            pool = list(dict.fromkeys(chain(pool, (repo for repo, _ in matches))))
+        # A narrow filter can exclude every collaborative hit. Fill from eligible
+        # popularity ranks first, then catalog-only repos which have no interactions.
+        if len(pool) < request.top_k:
+            selected = set(pool)
+            for repo in chain(self.popularity.popularity, catalog.index):
+                if repo in eligible and repo not in selected:
+                    pool.append(repo)
+                    selected.add(repo)
+                    if len(pool) == request.top_k:
+                        break
+        metadata = catalog.loc[pool].fillna("").to_dict("index")
+        query_text = f"{prompt} {' '.join(profile.dependencies)}".strip()
         x = self.features.transform(request.user_id, pool, query_text)
-        ranked, vectors = self._rank_features(pool, x, len(pool))
+        prompt_bonus = None
+        if prompt:
+            prompt_bonus = 0.15 * x[:, FEATURE_NAMES.index("metadata_stars_log")]
+            if not seen:
+                prompt_bonus += 2.0 * np.clip(x[:, FEATURE_NAMES.index("text_tfidf_sim")], 0.0, 1.0)
+        ranked, vectors = self._rank_features(pool, x, len(pool), prompt_bonus=prompt_bonus)
         items = [
             CandidateItem(
                 repo_full_name=repo,

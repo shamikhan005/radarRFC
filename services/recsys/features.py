@@ -39,6 +39,20 @@ class FeatureBuilder:
     item_text: sparse.csr_matrix
     history_text: sparse.csr_matrix
 
+    def __post_init__(self) -> None:
+        # Keep tower row IDs stable and index catalog-only repos with the fitted vocabulary.
+        # On loading older artifacts, item_text contains just the tower rows.
+        tower_names = self.tower.repo_names
+        extra = self.catalog.index.difference(tower_names)
+        self.catalog = self.catalog.loc[[*tower_names, *extra]]
+        if "stars_count" not in self.catalog:
+            self.catalog["stars_count"] = 0
+        if len(extra) and self.item_text.shape[0] == len(tower_names):
+            self.item_text = sparse.vstack(
+                (self.item_text, self.vectorizer.transform(self.catalog.loc[extra, "text"])),
+                format="csr",
+            )
+
     @classmethod
     def fit(
         cls,
@@ -87,10 +101,12 @@ class FeatureBuilder:
         catalog["text"] = (
             meta.index + " " + meta.description.fillna("") + " " + meta.language.fillna("")
         )
-        catalog["stars"] = np.log1p(meta.stars_count.fillna(0))
+        catalog["stars_count"] = meta.stars_count.fillna(0)
+        catalog["stars"] = np.log1p(catalog.stars_count)
         catalog["license"] = meta.license.isin(LICENSES).astype(float)
         catalog["license_name"] = meta.license.fillna("")
         catalog["description"] = meta.description.fillna("")
+        catalog["language"] = meta.language.fillna("")
         docs = catalog.text.to_dict()
         vectorizer = TfidfVectorizer(token_pattern=r"(?u)\b\w+\b", dtype=np.float32)
         item_text = vectorizer.fit_transform([docs[r] for r in tower.repo_names])
@@ -109,6 +125,23 @@ class FeatureBuilder:
             item_text,
             history_text,
         )
+
+    def retrieve_by_query(
+        self, query_text: str, k: int = 80, allowed_repos: set[str] | None = None
+    ) -> list[tuple[str, float]]:
+        """Return positive cosine matches, breaking ties by repository name."""
+        if k <= 0 or not query_text.strip():
+            return []
+        query = self.vectorizer.transform([query_text])
+        matches = (self.item_text @ query.T).tocoo()
+        names = self.catalog.index.take(matches.row)
+        hits = [
+            (name, float(score))
+            for name, score in zip(names, matches.data, strict=True)
+            if score > 0 and (allowed_repos is None or name in allowed_repos)
+        ]
+        hits.sort(key=lambda hit: (-hit[1], hit[0]))
+        return hits[:k]
 
     def transform(
         self, user_id: str, candidates: list[str], query_text: str | None = None

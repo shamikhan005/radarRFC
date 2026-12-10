@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from services.recsys.api import create_app, main, ranking_agreement
 from services.recsys.bandit import LinUCBBandit
+from services.recsys.features import FEATURE_NAMES
 from services.recsys.ranker import TwoStageRecommender
 from shared.schemas import RecommendRequest
 
@@ -34,12 +35,17 @@ def artifacts(tmp_path_factory):
         {
             "repo_full_name": names,
             "description": ["audio", "optics"] * 6,
+            "language": ["Python"] * 8 + ["Rust", "JavaScript", "Python", "Python"],
             "license": ["MIT"] * 10 + ["GPL-3.0", None],
-            "stars_count": [2**i for i in range(12)],
+            "stars_count": [8, 2, 0, 4, 5, 32, 64, 128, 256, 512, 1024, 2048],
         }
     )
+    catalog.loc[7, "description"] = "quantized inference library for FastAPI"
     model = TwoStageRecommender(retrieval_k=12)
-    model.fit(events.iloc[:96], events.iloc[96:], catalog)
+    train = events.iloc[:96]
+    model.fit(
+        pd.concat([train, train[train.repo_full_name == names[0]]]), events.iloc[96:], catalog
+    )
     model.model_version = "champion-v1"
     model.save(root / "champion")
     model.model_version = "challenger-v1"
@@ -87,13 +93,120 @@ def test_request_features_and_legacy_catalog(artifacts):
     request = RecommendRequest.model_validate(REQUEST)
     items, X = model.rank_candidates_for_request(request)
     names = [item.repo_full_name for item in items]
-    assert len(names) == 11 and "tools/pkg10" not in names and "tools/pkg11" in names
-    assert items[names.index("tools/pkg2")].description == "audio"
-    assert items[names.index("tools/pkg2")].license == "MIT"
+    assert set(names) == {f"tools/pkg{i}" for i in (0, 4, 5, 6, 7)}
+    assert items[names.index("tools/pkg4")].description == "audio"
+    assert items[names.index("tools/pkg4")].license == "MIT"
     np.testing.assert_array_equal(X, model.features.transform("default", names, "audio optics"))
     model.features.catalog = model.features.catalog[["stars", "text", "license"]]
     items, X = model.rank_candidates_for_request(request)
     assert len(items) == len(X) == 12 and all(item.license is None for item in items)
+
+
+@pytest.mark.parametrize(
+    "python_version,top_k,expected",
+    [
+        ("3.12", 5, {0, 4, 5, 6, 7}),
+        ("3.12", 8, set(range(8))),
+        ("3.12", 9, {*range(8), 11}),
+        ("3.12", 10, {*range(8), 10, 11}),
+        ("3.12", 11, {*range(10), 11}),
+        ("", 2, {0, 4, 5, 6, 7, 8, 9}),
+    ],
+)
+def test_serving_profile_filters(artifacts, python_version, top_k, expected):
+    model = TwoStageRecommender.load(artifacts / "champion")
+    request = RecommendRequest.model_validate(REQUEST | {"top_k": top_k})
+    request.repo_profile.python_version = python_version
+    request.repo_profile.allowed_licenses = ["mit"]
+    items, _ = model.rank_candidates_for_request(request)
+    assert {item.repo_full_name for item in items} == {f"tools/pkg{i}" for i in expected}
+
+
+def test_cold_prompt_retrieves_and_boosts_match(artifacts):
+    model = TwoStageRecommender.load(artifacts / "champion")
+    model.retrieval_k = 1
+    popular, target = "tools/pkg0", "tools/pkg7"
+    request = RecommendRequest.model_validate(
+        REQUEST | {"prompt": "quantized inference", "top_k": 1}
+    )
+    request.repo_profile.dependencies = []
+    assert model.retrieve(request.user_id) == [popular]
+    assert model.features.retrieve_by_query("quantized", allowed_repos={popular}) == []
+    items, x = model.rank_candidates_for_request(request)
+    assert [item.repo_full_name for item in items] == [target, popular]
+    raw = model.booster.predict(x, raw_score=True, num_threads=1)
+    text_bonus = 2 * x[:, FEATURE_NAMES.index("text_tfidf_sim")]
+    assert 0 < text_bonus[0] <= 2 and text_bonus[1] == 0
+    bonuses = text_bonus + 0.15 * x[:, FEATURE_NAMES.index("metadata_stars_log")]
+    for item, score, bonus in zip(items, raw, bonuses, strict=True):
+        assert item.recsys_score == pytest.approx(score + bonus)
+        attrs = {a.feature: a.contribution for a in item.attributions}
+        assert attrs["prompt_relevance_boost"] == pytest.approx(bonus)
+
+
+def test_prompt_ranks_upstream_above_zero_star_fork_with_copied_description(artifacts):
+    model = TwoStageRecommender.load(artifacts / "champion")
+    fork, upstream = "tools/pkg2", "tools/pkg4"
+    catalog = model.features.catalog
+    assert catalog.loc[[fork, upstream], "stars_count"].tolist() == [0, 5]
+    assert catalog.loc[fork, "description"] == catalog.loc[upstream, "description"] == "audio"
+    # Six requested results admit low-star repos. Tie the model predictions to
+    # isolate the serving bonus from any preference already learned by LightGBM.
+    request = RecommendRequest.model_validate(REQUEST | {"top_k": 6})
+    model.booster = Mock()
+    model.booster.predict.side_effect = lambda x, pred_contrib=False, **_: (
+        np.zeros((len(x), len(FEATURE_NAMES) + 1)) if pred_contrib else np.zeros(len(x))
+    )
+    items, x = model.rank_candidates_for_request(request)
+    names = [item.repo_full_name for item in items]
+    first, second = names.index(upstream), names.index(fork)
+    similarity = x[:, FEATURE_NAMES.index("text_tfidf_sim")]
+    assert similarity[first] == pytest.approx(similarity[second]) and similarity[first] > 0
+    assert first < second
+    assert items[first].recsys_score - items[second].recsys_score == pytest.approx(
+        0.15 * np.log1p(5)
+    )
+
+
+def test_query_index_loads_legacy_catalog_only_rows(artifacts, tmp_path):
+    model = TwoStageRecommender.load(artifacts / "champion")
+    # Legacy artifacts stored TF-IDF rows only for repos with training interactions.
+    catalog = model.features.catalog.drop(columns=["language", "stars_count"])
+    extra = "external/inference"
+    catalog.loc[extra] = catalog.loc["tools/pkg7"]
+    model.features.catalog = catalog.sort_index()
+    model.save(tmp_path)
+    restored = TwoStageRecommender.load(tmp_path)
+    features = restored.features
+    assert (features.catalog.stars_count == 0).all()
+    matches = features.retrieve_by_query("quantized", k=1)
+    assert [name for name, _ in matches] == [extra]
+    assert matches[0][1] == pytest.approx(features.transform("cold", [extra], "quantized")[0, -1])
+    items, _ = restored.rank_candidates_for_request(RecommendRequest.model_validate(REQUEST))
+    assert {item.repo_full_name for item in items} == {f"tools/pkg{i}" for i in range(10)}
+
+
+def test_warm_prompt_excludes_seen_and_applies_only_star_bonus(artifacts):
+    model = TwoStageRecommender.load(artifacts / "champion")
+    request = RecommendRequest.model_validate(REQUEST | {"user_id": "user1"})
+    items, x = model.rank_candidates_for_request(request)
+    assert x[:, FEATURE_NAMES.index("text_tfidf_sim")].max() > 0
+    assert model.history["user1"].isdisjoint(item.repo_full_name for item in items)
+    for item, row in zip(items, x, strict=True):
+        attrs = {a.feature: a.contribution for a in item.attributions}
+        assert attrs["prompt_relevance_boost"] == pytest.approx(
+            0.15 * row[FEATURE_NAMES.index("metadata_stars_log")]
+        )
+
+
+def test_blank_prompt_backfills_filtered_pool_and_skips_boost(artifacts):
+    model = TwoStageRecommender.load(artifacts / "champion")
+    model.retrieval_k = 1
+    request = RecommendRequest.model_validate(REQUEST | {"prompt": "  "})
+    request.repo_profile.allowed_licenses = ["gpl-3.0"]
+    items, _ = model.rank_candidates_for_request(request)
+    assert {item.repo_full_name for item in items} == {"tools/pkg10", "tools/pkg11"}
+    assert all(a.feature != "prompt_relevance_boost" for item in items for a in item.attributions)
 
 
 @pytest.mark.parametrize("endpoint", ["/v1/health", "/v1/telemetry"])
