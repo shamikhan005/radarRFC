@@ -260,12 +260,7 @@ export default function Workspace() {
       />
       <main className="workspace">
         <div className="page-heading">
-          <div>
-            <div className="eyebrow breadcrumb">
-              <i /> Agent console
-            </div>
-            <h1>Run workspace</h1>
-          </div>
+          <h1>Run workspace</h1>
           <span className={"run-badge " + run.status} role="status">
             <i className="dot" />
             {statuses[run.status]}

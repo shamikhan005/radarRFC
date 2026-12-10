@@ -5,8 +5,8 @@
 :root {
   --ink: #202321;
   --muted: #646a66;
-  --line: #d9ddd9;
-  --paper: #f7f8f6;
+  --line: #dce0da;
+  --paper: #f4f5f2;
   --accent: #446440;
   --mono:
     "IBM Plex Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
@@ -20,6 +20,7 @@ body {
   color: var(--ink);
   font:
     14px/1.5 Inter,
+    "Segoe UI",
     Arial,
     Helvetica,
     sans-serif;
@@ -77,7 +78,7 @@ time,
 .topbar {
   display: flex;
   align-items: center;
-  gap: 30px;
+  gap: 24px;
   background: #fff;
   border-bottom: 1px solid var(--line);
   padding: 14px clamp(18px, 3.8vw, 64px);
@@ -168,13 +169,14 @@ time,
 .workspace {
   max-width: 1680px;
   margin: auto;
-  padding: 32px clamp(18px, 3.8vw, 64px) 50px;
+  padding: clamp(24px, 3vw, 44px) clamp(18px, 3.8vw, 64px) 50px;
 }
 .page-heading {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin: 1px 0 24px;
+  gap: 12px;
+  margin-bottom: 24px;
 }
 .eyebrow {
   text-transform: uppercase;
@@ -183,23 +185,11 @@ time,
   font-weight: 600;
   color: var(--muted);
 }
-.breadcrumb {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-.breadcrumb i {
-  display: inline-block;
-  width: 15px;
-  height: 2px;
-  background: var(--accent);
-}
-h1 {
-  font-size: clamp(30px, 3vw, 44px);
+.page-heading h1 {
+  font-size: clamp(30px, 3vw, 40px);
   font-weight: 600;
-  letter-spacing: -0.052em;
+  letter-spacing: -0.045em;
   line-height: 1.14;
-  margin-top: 6px;
 }
 h2 {
   font-size: 17px;
@@ -252,18 +242,18 @@ h4 {
   min-width: 0;
   border: 1px solid var(--line);
   background: #fff;
-  border-radius: 9px;
-  box-shadow: 0 1px 2px #27302205;
+  border-radius: 12px;
+  box-shadow: 0 2px 5px -3px #26312626;
 }
 .panel-title {
   display: flex;
   align-items: center;
   gap: 10px;
-  border-bottom: 1px solid var(--line);
-  padding: 16px 20px;
+  padding: 18px 20px 0;
 }
 .panel-title > svg {
   color: #546451;
+  flex-shrink: 0;
 }
 .count,
 .chip {
@@ -326,11 +316,10 @@ textarea::placeholder {
   display: flex;
   align-items: center;
   gap: 4px;
-  background: #f5f6f3;
-  border: 1px solid #e1e4de;
+  background: #f2f4f0;
   color: #4f574e;
-  font-size: 10.5px;
-  padding: 3px 6px;
+  font-size: 12px;
+  padding: 4px 8px;
 }
 .form-row {
   display: grid;
@@ -399,7 +388,7 @@ button.primary:hover:not(:disabled) {
 }
 .stepper small {
   color: var(--muted);
-  font: 9px var(--mono);
+  font: 10px var(--mono);
 }
 [data-state="Active"] .step-indicator,
 [data-state="Retrying"] .step-indicator {
@@ -433,9 +422,8 @@ button.primary:hover:not(:disabled) {
 }
 .draft-empty,
 .inspector-empty {
-  border: 1px dashed #ced5ca;
-  border-radius: 6px;
-  background-color: #fafbf9;
+  border-radius: 8px;
+  background-color: #f5f7f3;
 }
 .draft-empty {
   display: flex;
@@ -482,9 +470,11 @@ button.primary:hover:not(:disabled) {
 }
 .tabs {
   display: flex;
-  gap: 4px;
-  padding: 0 12px;
-  border-bottom: 1px solid var(--line);
+  gap: 2px;
+  margin: 0 16px;
+  padding: 3px;
+  background: #f1f3ef;
+  border-radius: 8px;
 }
 .tabs button {
   display: flex;
@@ -492,14 +482,14 @@ button.primary:hover:not(:disabled) {
   align-items: center;
   gap: 5px;
   flex: 1;
-  padding: 9px 2px;
+  padding: 6px 2px;
   color: var(--muted);
-  border-radius: 0;
-  border-bottom: 2px solid transparent;
+  border-radius: 5px;
   font-size: 12px;
 }
 .tabs button[aria-pressed="true"] {
-  border-color: #405f42;
+  background: #fff;
+  box-shadow: 0 1px 3px #25332426;
   color: #263829;
   font-weight: 650;
 }
@@ -638,6 +628,8 @@ th {
 }
 .markdown h1 {
   font-size: 26px;
+  font-weight: 600;
+  line-height: 1.2;
 }
 .markdown h2 {
   font-size: 21px;
@@ -676,7 +668,7 @@ th {
   padding: 14px 20px;
   border-top: 1px solid var(--line);
   background: #fafbf9;
-  border-radius: 0 0 9px 9px;
+  border-radius: 0 0 12px 12px;
 }
 .review-bar label span {
   font-weight: 400;
@@ -740,9 +732,11 @@ th {
     order: 3;
     width: 100%;
   }
-  .launch-form,
-  .panel-title {
+  .launch-form {
     padding: 14px;
+  }
+  .panel-title {
+    padding: 14px 14px 0;
   }
   .form-row {
     grid-template-columns: minmax(0, 1fr) 90px;
