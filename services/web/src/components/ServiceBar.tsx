@@ -15,9 +15,6 @@ export function ServiceBar({
   return (
     <header className="topbar">
       <a className="brand" href="./" aria-label="RadarRFC workspace">
-        <span className="brand-mark">
-          <Icon name="radar" size={24} />
-        </span>
         Radar<span>RFC</span>
       </a>
       <div className="service-cluster" aria-label="Service health">
@@ -49,9 +46,16 @@ export function ServiceBar({
         })}
         {health?.recsys && (
           <span className="model-info">
-            Champion {health.recsys.champion_version} · Challenger{" "}
-            {health.recsys.challenger_version ?? "—"} ·{" "}
-            {health.recsys.bandit_updates} bandit updates
+            <span title={health.recsys.champion_version}>
+              Champion <code>{health.recsys.champion_version}</code>
+            </span>
+            <span title={health.recsys.challenger_version ?? "No challenger"}>
+              Challenger{" "}
+              <code>{health.recsys.challenger_version ?? "None"}</code>
+            </span>
+            <span className="update-count">
+              <b>{health.recsys.bandit_updates}</b> bandit updates
+            </span>
           </span>
         )}
       </div>

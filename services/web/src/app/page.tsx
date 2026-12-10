@@ -259,13 +259,25 @@ export default function Workspace() {
         toggle={() => setOpen((o) => !o)}
       />
       <main className="workspace">
-        <div className="page-heading">
-          <h1>Run workspace</h1>
-          <span className={"run-badge " + run.status} role="status">
-            <i className="dot" />
-            {statuses[run.status]}
-          </span>
-        </div>
+        <header className="workspace-header">
+          <div className="page-heading">
+            <h1>Run workspace</h1>
+            <span className={"run-badge " + run.status} role="status">
+              <i className="dot" />
+              {statuses[run.status]}
+            </span>
+          </div>
+          <dl className="run-summary">
+            <div>
+              <dt>Candidates</dt>
+              <dd>{run.candidates.length}</dd>
+            </div>
+            <div>
+              <dt>Sandbox attempts</dt>
+              <dd>{run.reports.length}</dd>
+            </div>
+          </dl>
+        </header>
         <div className={"workspace-grid" + (open ? " with-inspector" : "")}>
           <div className="main-pane">
             <section className="panel">
@@ -283,10 +295,19 @@ export default function Workspace() {
                   placeholder="Describe the library or capability you need…"
                   rows={3}
                 />
-                <div className="presets">
+                <div
+                  className="presets"
+                  role="group"
+                  aria-label="Preset prompts"
+                >
                   <span>Presets</span>
                   {presets.map((p) => (
-                    <button type="button" key={p} onClick={() => setPrompt(p)}>
+                    <button
+                      type="button"
+                      key={p}
+                      aria-pressed={prompt === p}
+                      onClick={() => setPrompt(p)}
+                    >
                       <Icon name="preset" size={12} />
                       {p}
                     </button>
@@ -366,10 +387,12 @@ export default function Workspace() {
                   );
                 })}
               </ol>
-              <div className="pipeline-footer">
-                <span className="mono">RUN ID</span>
-                <code>{run.id ?? "—"}</code>
-              </div>
+              {run.id && (
+                <div className="pipeline-footer">
+                  <span className="mono">RUN ID</span>
+                  <code>{run.id}</code>
+                </div>
+              )}
             </section>
             <Draft
               key={run.id ?? "idle"}

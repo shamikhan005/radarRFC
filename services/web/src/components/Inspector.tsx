@@ -282,18 +282,16 @@ export function Inspector(props: InspectorProps) {
   const [tab, setTab] = useState(0);
   return (
     <aside id="inspector" className="inspector panel">
-      <div className="inspector-head">
-        <div className="eyebrow">Under the hood</div>
-        <div className="flex items-center justify-between">
-          <h2>Inspector</h2>
-          <button
-            className="icon-button"
-            aria-label="Close inspector"
-            onClick={props.close}
-          >
-            <Icon name="close" />
-          </button>
-        </div>
+      <div className="panel-title inspector-head">
+        <Icon name="panel" />
+        <h2>Inspector</h2>
+        <button
+          className="icon-button ml-auto"
+          aria-label="Close inspector"
+          onClick={props.close}
+        >
+          <Icon name="close" />
+        </button>
       </div>
       <nav className="tabs" aria-label="Inspector views">
         {tabs.map(([icon, label, full], i) => (

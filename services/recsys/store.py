@@ -32,6 +32,9 @@ class TelemetryStore:
                 CREATE TABLE IF NOT EXISTS feedback_events (
                     id INTEGER PRIMARY KEY, payload TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS sandbox_fail_by_repo
+                    ON feedback_events (json_extract(payload, '$.repo_full_name'))
+                    WHERE json_extract(payload, '$.action') = 'sandbox_fail';
                 CREATE TABLE IF NOT EXISTS shadow_logs (
                     request_id TEXT PRIMARY KEY, champion_version TEXT NOT NULL,
                     challenger_version TEXT NOT NULL, kendall_tau REAL NOT NULL,
@@ -58,6 +61,19 @@ class TelemetryStore:
     def policy(self) -> LinUCBBandit:
         with self.connection() as conn:
             return self._policy(conn)
+
+    def serving_feedback(self) -> tuple[LinUCBBandit, dict[str, int]]:
+        """Read the policy and per-repo failure counts from the same feedback snapshot."""
+        with self.connection() as conn:
+            conn.execute("BEGIN")
+            policy = self._policy(conn)
+            failures = conn.execute("""
+                SELECT json_extract(payload, '$.repo_full_name') AS repo_full_name, COUNT(*)
+                FROM feedback_events
+                WHERE json_extract(payload, '$.action') = 'sandbox_fail'
+                GROUP BY repo_full_name
+            """)
+            return policy, dict(failures)
 
     def record_served(self, request_id: str, items: list[CandidateItem], X: np.ndarray) -> None:
         with self.connection() as conn:

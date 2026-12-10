@@ -35,14 +35,15 @@ class ServingRanker:
         self.lock = Lock()
 
     def score(
-        self, request: RecommendRequest, policy: LinUCBBandit
+        self, request: RecommendRequest, policy: LinUCBBandit, fail_counts: dict[str, int]
     ) -> tuple[list[CandidateItem], np.ndarray, float]:
         start = perf_counter()
         with self.lock:
             items, X = self.model.rank_candidates_for_request(request)
         for item, bonus in zip(items, policy.score_batch(X), strict=True):
             item.bandit_bonus = float(bonus)
-            item.final_score = item.recsys_score + item.bandit_bonus
+            penalty = 2.0 * min(fail_counts.get(item.repo_full_name, 0), 3)
+            item.final_score = item.recsys_score + item.bandit_bonus - penalty
         order = sorted(range(len(items)), key=lambda i: -items[i].final_score)[: request.top_k]
         return [items[i] for i in order], X[order], (perf_counter() - start) * 1000
 
@@ -135,12 +136,13 @@ def create_app(
         rank: ServingRanker,
         request: RecommendRequest,
         policy: LinUCBBandit,
+        fail_counts: dict[str, int],
         served: RecommendResponse,
         champion_ms: float,
     ) -> None:
         try:
             with metrics.shadow_latency.time():
-                items, _, challenger_ms = rank.score(request, policy)
+                items, _, challenger_ms = rank.score(request, policy, fail_counts)
             tau, overlap = ranking_agreement(
                 [c.repo_full_name for c in served.candidates], [c.repo_full_name for c in items]
             )
@@ -159,14 +161,16 @@ def create_app(
 
     @app.post("/v1/recommend")
     def recommend(request: RecommendRequest, background: BackgroundTasks) -> RecommendResponse:
-        policy = store.policy()
-        items, X, champion_ms = champion.score(request, policy)
+        policy, fail_counts = store.serving_feedback()
+        items, X, champion_ms = champion.score(request, policy, fail_counts)
         served = RecommendResponse(
             request_id=uuid4().hex, model_version=champion.version, candidates=items
         )
         store.record_served(served.request_id, items, X)
         if challenger is not None:
-            background.add_task(shadow, challenger, request, policy, served, champion_ms)
+            background.add_task(
+                shadow, challenger, request, policy, fail_counts, served, champion_ms
+            )
         return served
 
     @app.post("/v1/feedback")

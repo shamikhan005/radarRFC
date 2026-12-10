@@ -244,9 +244,9 @@ class TwoStageRecommender:
         x = self.features.transform(request.user_id, pool, query_text)
         prompt_bonus = None
         if prompt:
-            prompt_bonus = 0.15 * x[:, FEATURE_NAMES.index("metadata_stars_log")]
-            if not seen:
-                prompt_bonus += 2.0 * np.clip(x[:, FEATURE_NAMES.index("text_tfidf_sim")], 0.0, 1.0)
+            similarity = np.clip(x[:, FEATURE_NAMES.index("text_tfidf_sim")], 0.0, 1.0)
+            stars_log = x[:, FEATURE_NAMES.index("metadata_stars_log")]
+            prompt_bonus = 2.0 * similarity + np.where(similarity > 0, 0.05 * stars_log, 0.0)
         ranked, vectors = self._rank_features(pool, x, len(pool), prompt_bonus=prompt_bonus)
         items = [
             CandidateItem(

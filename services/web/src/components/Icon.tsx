@@ -1,10 +1,4 @@
 const paths = {
-  radar: (
-    <>
-      <path d="M20 12a8 8 0 1 1-8-8m4 8a4 4 0 1 1-4-4m0 4 8-8" />
-      <circle cx="12" cy="12" r="1" />
-    </>
-  ),
   launch: (
     <>
       <path d="m4 6 6 6-6 6m8 0h8" />

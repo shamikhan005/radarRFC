@@ -37,7 +37,7 @@ def artifacts(tmp_path_factory):
             "description": ["audio", "optics"] * 6,
             "language": ["Python"] * 8 + ["Rust", "JavaScript", "Python", "Python"],
             "license": ["MIT"] * 10 + ["GPL-3.0", None],
-            "stars_count": [8, 2, 0, 4, 5, 32, 64, 128, 256, 512, 1024, 2048],
+            "stars_count": [300_000, 2, 0, 4, 5, 32, 64, 128, 256, 512, 1024, 2048],
         }
     )
     catalog.loc[7, "description"] = "quantized inference library for FastAPI"
@@ -137,11 +137,15 @@ def test_cold_prompt_retrieves_and_boosts_match(artifacts):
     raw = model.booster.predict(x, raw_score=True, num_threads=1)
     text_bonus = 2 * x[:, FEATURE_NAMES.index("text_tfidf_sim")]
     assert 0 < text_bonus[0] <= 2 and text_bonus[1] == 0
-    bonuses = text_bonus + 0.15 * x[:, FEATURE_NAMES.index("metadata_stars_log")]
-    for item, score, bonus in zip(items, raw, bonuses, strict=True):
-        assert item.recsys_score == pytest.approx(score + bonus)
-        attrs = {a.feature: a.contribution for a in item.attributions}
-        assert attrs["prompt_relevance_boost"] == pytest.approx(bonus)
+    stars_log = x[:, FEATURE_NAMES.index("metadata_stars_log")]
+    assert stars_log[1] > stars_log[0]
+    match_bonus = text_bonus[0] + 0.05 * stars_log[0]
+    assert items[0].recsys_score == pytest.approx(raw[0] + match_bonus)
+    assert {a.feature: a.contribution for a in items[0].attributions}[
+        "prompt_relevance_boost"
+    ] == pytest.approx(match_bonus)
+    assert items[1].recsys_score == pytest.approx(raw[1])
+    assert all(a.feature != "prompt_relevance_boost" for a in items[1].attributions)
 
 
 def test_prompt_ranks_upstream_above_zero_star_fork_with_copied_description(artifacts):
@@ -164,7 +168,7 @@ def test_prompt_ranks_upstream_above_zero_star_fork_with_copied_description(arti
     assert similarity[first] == pytest.approx(similarity[second]) and similarity[first] > 0
     assert first < second
     assert items[first].recsys_score - items[second].recsys_score == pytest.approx(
-        0.15 * np.log1p(5)
+        0.05 * np.log1p(5)
     )
 
 
@@ -186,7 +190,7 @@ def test_query_index_loads_legacy_catalog_only_rows(artifacts, tmp_path):
     assert {item.repo_full_name for item in items} == {f"tools/pkg{i}" for i in range(10)}
 
 
-def test_warm_prompt_excludes_seen_and_applies_only_star_bonus(artifacts):
+def test_warm_prompt_excludes_seen_and_boosts_matches(artifacts):
     model = TwoStageRecommender.load(artifacts / "champion")
     request = RecommendRequest.model_validate(REQUEST | {"user_id": "user1"})
     items, x = model.rank_candidates_for_request(request)
@@ -194,9 +198,10 @@ def test_warm_prompt_excludes_seen_and_applies_only_star_bonus(artifacts):
     assert model.history["user1"].isdisjoint(item.repo_full_name for item in items)
     for item, row in zip(items, x, strict=True):
         attrs = {a.feature: a.contribution for a in item.attributions}
-        assert attrs["prompt_relevance_boost"] == pytest.approx(
-            0.15 * row[FEATURE_NAMES.index("metadata_stars_log")]
-        )
+        similarity = row[FEATURE_NAMES.index("text_tfidf_sim")]
+        stars_log = row[FEATURE_NAMES.index("metadata_stars_log")]
+        expected = 2 * similarity + (0.05 * stars_log if similarity > 0 else 0)
+        assert attrs.get("prompt_relevance_boost", 0) == pytest.approx(expected)
 
 
 def test_blank_prompt_backfills_filtered_pool_and_skips_boost(artifacts):
@@ -286,6 +291,54 @@ def test_feedback_closed_loop(artifacts, tmp_path):
         )
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+
+def test_sandbox_failures_demote_only_the_failed_repo_and_cap_at_three(artifacts, tmp_path):
+    db = tmp_path / "state.db"
+    champion = artifacts / "champion"
+    request = REQUEST | {"top_k": 5}
+    with TestClient(create_app(champion, artifacts / "challenger", db, bandit_alpha=0)) as client:
+        served = client.post("/v1/recommend", json=request).json()
+        first, second, *_ = served["candidates"]
+        failed_repo = first["repo_full_name"]
+        # Zero rewards and zero exploration isolate the explicit failure penalty.
+        event = {"request_id": served["request_id"], "reward": 0, "reason": "test"}
+        assert (
+            client.post(
+                "/v1/feedback",
+                json=event
+                | {
+                    "repo_full_name": second["repo_full_name"],
+                    "action": "reject",
+                },
+            ).status_code
+            == 200
+        )
+        for penalty in (2, 4, 6, 6):
+            response = client.post(
+                "/v1/feedback",
+                json=event
+                | {
+                    "repo_full_name": failed_repo,
+                    "action": "sandbox_fail",
+                },
+            )
+            assert response.status_code == 200
+            served = client.post("/v1/recommend", json=request | {"user_id": "another-user"}).json()
+            event["request_id"] = served["request_id"]
+            candidates = served["candidates"]
+            assert failed_repo in [c["repo_full_name"] for c in candidates[1:]]
+            for item in candidates:
+                expected = penalty if item["repo_full_name"] == failed_repo else 0
+                assert item["final_score"] == pytest.approx(
+                    item["recsys_score"] + item["bandit_bonus"] - expected
+                )
+        shadow = client.get("/v1/telemetry").json()["recent_shadow_logs"][0]
+        assert shadow["kendall_tau"] == pytest.approx(1)
+
+    with TestClient(create_app(champion, db_path=db)) as client:
+        result = client.post("/v1/recommend", json=REQUEST | {"top_k": 1}).json()
+        assert result["candidates"][0]["repo_full_name"] != failed_repo
 
 
 def test_shadow_telemetry(artifacts, tmp_path):
