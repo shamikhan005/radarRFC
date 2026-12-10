@@ -3,8 +3,6 @@
 RadarRFC closes the engineering radar loop by ranking newly active GitHub repositories for your codebase with a two-stage recommender, using a stateful LangGraph 1.x agent to verify candidates in a two-phase Docker sandbox with an air-gapped smoke test, draft a verified RFC, and pause at a durable human approval gate, then feeding sandbox failures and human decisions back into an online LinUCB bandit.
 
 [![MLOps CI](https://github.com/shamikhan005/radarRFC/actions/workflows/mlops-ci.yml/badge.svg)](https://github.com/shamikhan005/radarRFC/actions/workflows/mlops-ci.yml)
-[MIT License](LICENSE)
-
 ## Architecture & Live Workspace
 
 ![RadarRFC System Architecture](docs/architecture.png)
@@ -146,3 +144,5 @@ curl http://127.0.0.1:8001/v1/telemetry
 ├── docs/                System architecture and workspace images
 └── .github/             CI workflow
 ```
+
+[MIT License](LICENSE)
