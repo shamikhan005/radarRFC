@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -10,6 +11,18 @@ class StartRunRequest(BaseModel):
     target_repo_url: str
     user_id: str = "default"
     max_attempts: int = 3
+
+
+class NodeSpan(BaseModel):
+    node: str
+    started_at: datetime
+    duration_ms: float = Field(ge=0)
+    summary: str
+
+
+class RunTraceResponse(BaseModel):
+    run_id: str
+    spans: list[NodeSpan]
 
 
 class RunStateResponse(BaseModel):

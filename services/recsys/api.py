@@ -12,11 +12,14 @@ from uuid import uuid4
 
 import numpy as np
 import uvicorn
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from scipy.stats import kendalltau
+from starlette.middleware.base import RequestResponseEndpoint
 
 from services.recsys.bandit import LinUCBBandit
 from services.recsys.features import FEATURE_NAMES
+from services.recsys.metrics_prom import RecSysMetrics
 from services.recsys.ranker import TwoStageRecommender
 from services.recsys.store import TelemetryStore
 from shared.schemas import CandidateItem, FeedbackEvent, RecommendRequest, RecommendResponse
@@ -88,6 +91,26 @@ def create_app(
         yield
 
     app = FastAPI(lifespan=lifespan)
+    metrics = RecSysMetrics()
+
+    @app.middleware("http")
+    async def measure_request(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        if request.method != "POST" or request.url.path != "/v1/recommend":
+            return await call_next(request)
+        status = 500
+        with metrics.latency.time():
+            try:
+                response = await call_next(request)
+                status = response.status_code
+                return response
+            finally:
+                metrics.requests.labels(str(status)).inc()
+
+    @app.get("/metrics", response_class=Response)
+    def scrape() -> Response:
+        return Response(
+            generate_latest(metrics.registry), headers={"Content-Type": CONTENT_TYPE_LATEST}
+        )
 
     @app.get("/v1/health")
     def health() -> dict[str, Any]:
@@ -106,7 +129,8 @@ def create_app(
         champion_ms: float,
     ) -> None:
         try:
-            items, _, challenger_ms = rank.score(request, policy)
+            with metrics.shadow_latency.time():
+                items, _, challenger_ms = rank.score(request, policy)
             tau, overlap = ranking_agreement(
                 [c.repo_full_name for c in served.candidates], [c.repo_full_name for c in items]
             )
@@ -119,6 +143,7 @@ def create_app(
                 champion_ms,
                 challenger_ms,
             )
+            metrics.agreement.set(tau)
         except Exception:
             logger.exception("Shadow scoring failed for request %s", served.request_id)
 
@@ -140,6 +165,8 @@ def create_app(
         if result is None:
             raise HTTPException(status_code=404, detail="Unknown served request/candidate pair")
         updates, bonus = result
+        metrics.feedback.labels(event.action).inc()
+        metrics.updates.inc()
         return {"status": "updated", "bandit_updates": updates, "new_bandit_bonus": bonus}
 
     @app.get("/v1/telemetry")

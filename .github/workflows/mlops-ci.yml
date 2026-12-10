@@ -1,0 +1,54 @@
+name: MLOps CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-type-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run mypy shared/ services/ evals/
+      - run: uv run pytest -m "not docker" -q
+
+  agent-trajectory-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run pytest evals/test_agent_trajectories.py -v
+
+  recsys-regression-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run python -m evals.recsys_regression --interactions evals/fixtures/real_gh_sample.parquet --repos evals/fixtures/real_repos_sample.parquet
+
+  docker-sandbox-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: docker build -f infra/sandbox.Dockerfile -t radar-rfc-sandbox:py312 .
+      - run: uv run pytest -m docker -v

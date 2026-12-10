@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -22,6 +22,7 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from services.agent.adapters import (
     GitHubIssuePublisher,
@@ -31,10 +32,11 @@ from services.agent.adapters import (
     TemplateRFCDrafter,
     resolve_llm_config,
 )
-from services.agent.api_models import RunStateResponse, StartRunRequest
+from services.agent.api_models import RunStateResponse, RunTraceResponse, StartRunRequest
 from services.agent.graph import build_radar_rfc_graph
 from services.agent.ports import AgentDependencies, RFCDrafter
 from services.agent.sandbox import DockerSandboxRunner
+from services.agent.telemetry import AgentMetrics, NodeTrace, TraceStore, build_langfuse_callbacks
 from shared.schemas import (
     ApprovalDecision,
     CandidateItem,
@@ -60,12 +62,15 @@ def create_agent_app(
     cors_origins: list[str] | None = None,
 ) -> FastAPI:
     graph: CompiledStateGraph
+    traces: TraceStore
+    metrics = AgentMetrics()
+    callbacks = build_langfuse_callbacks(os.environ)
     active: set[str] = set()
     lock = Lock()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        nonlocal graph
+        nonlocal graph, traces
         checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
         serde = JsonPlusSerializer(
             allowed_msgpack_modules=[
@@ -76,7 +81,11 @@ def create_agent_app(
                 ApprovalDecision,
             ]
         )
-        with closing(sqlite3.connect(str(checkpoint_db_path), check_same_thread=False)) as conn:
+        with (
+            closing(sqlite3.connect(checkpoint_db_path, check_same_thread=False)) as conn,
+            closing(sqlite3.connect(checkpoint_db_path, check_same_thread=False)) as trace_conn,
+        ):
+            traces = TraceStore(trace_conn)
             graph = build_radar_rfc_graph(deps, SqliteSaver(conn, serde=serde))
             yield
 
@@ -132,17 +141,40 @@ def create_agent_app(
                 if state(run_id).status != "interrupted":
                     raise HTTPException(409, "Run is not waiting for approval")
                 graph_input = Command(resume=request)
+                metrics.decisions.labels(request.action).inc()
             else:
                 graph_input = request.model_dump()
             try:
-                graph.invoke(graph_input, config=_config(run_id))
+                graph.invoke(graph_input, config=trace_config(run_id))
             except Exception:
+                metrics.runs.labels("failed").inc()
                 logger.exception("Agent invocation failed for run %s", run_id)
                 failed = state(run_id)
                 if failed.status == "failed":
                     return failed
                 raise
-            return state(run_id)
+            result = state(run_id)
+            if isinstance(request, StartRunRequest) or result.status != "interrupted":
+                metrics.runs.labels(result.status).inc()
+            return result
+
+    def trace_config(run_id: str) -> RunnableConfig:
+        return {
+            **_config(run_id),
+            "callbacks": [NodeTrace(run_id, traces, metrics), *callbacks],
+        }
+
+    @app.get("/metrics", response_class=Response)
+    def scrape() -> Response:
+        return Response(
+            generate_latest(metrics.registry), headers={"Content-Type": CONTENT_TYPE_LATEST}
+        )
+
+    @app.get("/v1/runs/{run_id}/trace")
+    def trace(run_id: str) -> RunTraceResponse:
+        if graph.get_state(_config(run_id)).created_at is None:
+            raise HTTPException(404, "Unknown run")
+        return RunTraceResponse(run_id=run_id, spans=traces.spans(run_id))
 
     @app.get("/v1/health")
     def health() -> dict[str, str]:
@@ -160,7 +192,7 @@ def create_agent_app(
             with reserve(run_id):
                 try:
                     for chunk in graph.stream(
-                        request.model_dump(), config=_config(run_id), stream_mode="updates"
+                        request.model_dump(), config=trace_config(run_id), stream_mode="updates"
                     ):
                         for node, update in chunk.items():
                             if node != "__interrupt__":
@@ -171,6 +203,7 @@ def create_agent_app(
                     final = state(run_id)
                     event = "interrupt" if final.status == "interrupted" else "complete"
                 except Exception as exc:
+                    metrics.runs.labels("failed").inc()
                     logger.exception("Agent stream failed for run %s", run_id)
                     try:
                         final = state(run_id)
@@ -181,6 +214,7 @@ def create_agent_app(
                         )
                     terminal = _frame("error", {**final.model_dump(), "error": str(exc)})
                 else:
+                    metrics.runs.labels(final.status).inc()
                     terminal = _frame(event, final)
             yield terminal
 
