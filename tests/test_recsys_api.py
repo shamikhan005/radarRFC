@@ -96,6 +96,19 @@ def test_request_features_and_legacy_catalog(artifacts):
     assert len(items) == len(X) == 12 and all(item.license is None for item in items)
 
 
+@pytest.mark.parametrize("endpoint", ["/v1/health", "/v1/telemetry"])
+def test_browser_cors(artifacts, tmp_path, endpoint):
+    origin = "http://localhost:3000"
+    with TestClient(create_app(artifacts / "champion", db_path=tmp_path / "state.db")) as client:
+        response = client.get(endpoint, headers={"Origin": origin})
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] == origin
+        assert (
+            "access-control-allow-origin"
+            not in client.get(endpoint, headers={"Origin": "https://unlisted.example"}).headers
+        )
+
+
 def test_feedback_closed_loop(artifacts, tmp_path):
     db = tmp_path / "nested" / "state.db"
     champion = artifacts / "champion"

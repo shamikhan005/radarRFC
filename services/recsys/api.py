@@ -13,6 +13,7 @@ from uuid import uuid4
 import numpy as np
 import uvicorn
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from scipy.stats import kendalltau
 from starlette.middleware.base import RequestResponseEndpoint
@@ -71,6 +72,7 @@ def create_app(
     challenger_dir: Path | None = None,
     db_path: Path = Path("data/recsys_service.db"),
     bandit_alpha: float = 0.25,
+    cors_origins: list[str] | None = None,
 ) -> FastAPI:
     champion: ServingRanker
     challenger: ServingRanker | None = None
@@ -91,6 +93,14 @@ def create_app(
         yield
 
     app = FastAPI(lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins
+        if cors_origins is not None
+        else ["http://localhost:3000", "http://127.0.0.1:3000"],
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
+    )
     metrics = RecSysMetrics()
 
     @app.middleware("http")

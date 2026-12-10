@@ -21,6 +21,8 @@ data/
 
 # Node
 node_modules/
+services/web/.next/
+services/web/*.tsbuildinfo
 coverage/
 npm-debug.log*
 yarn-debug.log*
