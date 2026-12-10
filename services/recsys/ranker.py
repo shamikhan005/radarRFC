@@ -12,7 +12,7 @@ import pandas as pd
 
 from services.recsys.baselines import PopularityRecommender
 from services.recsys.features import FEATURE_NAMES, FeatureBuilder
-from shared.schemas import FeatureAttribution
+from shared.schemas import CandidateItem, FeatureAttribution, RecommendRequest
 
 
 class TwoStageRecommender:
@@ -160,6 +160,14 @@ class TwoStageRecommender:
         if not candidates or top_k <= 0:
             return []
         x = self.features.transform(user_id, candidates, query_text)
+        ranked, _ = self._rank_features(candidates, x, top_k)
+        return ranked
+
+    def _rank_features(
+        self, candidates: list[str], x: np.ndarray, top_k: int
+    ) -> tuple[list[tuple[str, float, list[FeatureAttribution]]], np.ndarray]:
+        if not candidates:
+            return [], x
         scores = np.asarray(self.booster.predict(x, raw_score=True, num_threads=1))
         order = np.argsort(-scores, kind="stable")[:top_k]
         contributions = np.asarray(self.booster.predict(x[order], pred_contrib=True, num_threads=1))
@@ -171,7 +179,41 @@ class TwoStageRecommender:
                 for j in np.argsort(-abs(row[:-1]), kind="stable")[:5]
             ]
             result.append((candidates[i], float(scores[i]), attrs))
-        return result
+        return result, x[order]
+
+    def rank_candidates_for_request(
+        self, request: RecommendRequest
+    ) -> tuple[list[CandidateItem], np.ndarray]:
+        pool = self.retrieve(request.user_id)
+        # Older artifacts have only a binary license feature, not the original identifier.
+        metadata = (
+            self.features.catalog.reindex(index=pool, columns=["description", "license_name"])
+            .fillna("")
+            .to_dict("index")
+        )
+        allowed = set(request.repo_profile.allowed_licenses)
+        pool = [
+            repo
+            for repo in pool
+            if not metadata[repo]["license_name"] or metadata[repo]["license_name"] in allowed
+        ]
+        query_text = f"{request.prompt} {' '.join(request.repo_profile.dependencies)}".strip()
+        x = self.features.transform(request.user_id, pool, query_text)
+        ranked, vectors = self._rank_features(pool, x, len(pool))
+        items = [
+            CandidateItem(
+                repo_full_name=repo,
+                package_name=repo.rsplit("/", 1)[-1],
+                license=metadata[repo]["license_name"] or None,
+                description=metadata[repo]["description"],
+                source_url=f"https://github.com/{repo}",
+                recsys_score=score,
+                final_score=score,
+                attributions=attrs,
+            )
+            for repo, score, attrs in ranked
+        ]
+        return items, vectors
 
     def save(self, artifact_dir: Path) -> Path:
         """Publish immutable files with a single atomic manifest replacement."""

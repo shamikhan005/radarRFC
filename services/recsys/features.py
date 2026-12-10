@@ -89,6 +89,8 @@ class FeatureBuilder:
         )
         catalog["stars"] = np.log1p(meta.stars_count.fillna(0))
         catalog["license"] = meta.license.isin(LICENSES).astype(float)
+        catalog["license_name"] = meta.license.fillna("")
+        catalog["description"] = meta.description.fillna("")
         docs = catalog.text.to_dict()
         vectorizer = TfidfVectorizer(token_pattern=r"(?u)\b\w+\b", dtype=np.float32)
         item_text = vectorizer.fit_transform([docs[r] for r in tower.repo_names])
