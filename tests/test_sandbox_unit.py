@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import pytest
+from docker.errors import APIError
+from requests.exceptions import ReadTimeout
 
 from services.agent.sandbox import DockerSandboxRunner
 from shared.schemas import CandidateItem, TargetRepoProfile
@@ -76,6 +78,8 @@ def test_runs_hardened_phases_and_reads_measurements(case, engine):
             "ephemeral-volume": {"bind": "/sandbox_venv", "mode": "ro" if i == 2 else "rw"}
         }
         containers[i].remove.assert_called_once_with(force=True)
+        containers[i].wait.assert_called_once_with(timeout=120)
+        containers[i].kill.assert_not_called()
     assert phase_calls[0].kwargs["command"][:3] == ["uv", "pip", "compile"]
     assert phase_calls[2].kwargs["command"] == [
         "/sandbox_venv/venv/bin/python",
@@ -142,6 +146,35 @@ def test_engine_failure_cleans_up(case, engine, index, operation):
         container.remove.assert_called_once_with(force=True)
     client.volumes.create.return_value.remove.assert_called_once_with(force=True)
     client.close.assert_not_called()
+
+
+@pytest.mark.parametrize("index, stage", [(0, "resolve"), (1, "install"), (2, "smoke")])
+def test_docker_wait_timeout_kills_and_removes_container(case, engine, index, stage):
+    client, containers = engine
+    stalled = containers[index]
+    stalled.wait.side_effect = ReadTimeout()
+    if stage == "install":
+        stalled.kill.side_effect = APIError("container already stopped")
+
+    report = DockerSandboxRunner(client=client, timeout=7).validate(*case, SMOKE)
+
+    assert report.license_ok and not report.dependency_conflict
+    assert report.conflict_log is None
+    assert report.exit_code == 124 and report.smoke_test_passed is False
+    assert f"[{stage}] Sandbox timeout (7s)" in report.raw_logs
+    assert client.containers.create.call_count == index + 1
+    assert stalled.method_calls[-3:] == [
+        call.wait(timeout=7),
+        call.kill(),
+        call.remove(force=True),
+    ]
+    client.volumes.create.return_value.remove.assert_called_once_with(force=True)
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf")])
+def test_runner_rejects_invalid_timeout(timeout):
+    with pytest.raises(ValueError, match="timeout"):
+        DockerSandboxRunner(timeout=timeout)
 
 
 @pytest.mark.parametrize(

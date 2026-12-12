@@ -1,6 +1,6 @@
 # RadarRFC
 
-RadarRFC closes the engineering radar loop by ranking newly active GitHub repositories for your codebase with a two-stage recommender, using a stateful LangGraph 1.x agent to verify candidates in a two-phase Docker sandbox with an air-gapped smoke test, draft a verified RFC, and pause at a durable human approval gate, then feeding sandbox failures and human decisions back into an online LinUCB bandit.
+RadarRFC ranks newly active GitHub repositories for your codebase with a two-stage recommender. A stateful LangGraph 1.x agent checks each candidate's license, installation, and import in a two-phase Docker workflow. It drafts an RFC for a passing candidate and pauses for human approval. Sandbox failures and human decisions feed back into an online LinUCB bandit.
 
 [![MLOps CI](https://github.com/shamikhan005/radarRFC/actions/workflows/mlops-ci.yml/badge.svg)](https://github.com/shamikhan005/radarRFC/actions/workflows/mlops-ci.yml)
 ## Architecture & Live Workspace
@@ -22,23 +22,57 @@ The benchmark uses **47,746 real interactions** from all 24 UTC hours of GH Arch
 | Stage-1 Hybrid (RRF) | 0.03152 | 0.12108 | 0.02778 | 0.09746 | 0.03666 |
 | Full Two-Stage (Two-Tower + LightGBM LambdaRank) | **0.05315** | 0.13243 | **0.03732** | **0.12087** | **0.04421** |
 
-The full ranker improves NDCG@10 over co-occurrence by **7.7% on validation** and **11.3% on test**. On test it also improves Recall@50 by **19.9%** over co-occurrence and NDCG@10 by **31.2%** over popularity.
+#### Paired test results
+
+Each delta is Full Two-Stage (training seed 42) minus the baseline on the same **3,159 test users**. We resampled users with replacement 1,000 times (seed 42). The intervals use the 2.5th and 97.5th percentiles. Two-sided p-values use the centered bootstrap distribution with a plus-one correction and no adjustment for multiple comparisons.
+
+| Baseline | Test metric | Delta | 95% CI | p-value |
+| --- | --- | ---: | ---: | ---: |
+| PopularityRecommender | NDCG@10 | +0.008886 | [+0.005383, +0.012413] | 0.000999 |
+| ItemCooccurrenceRecommender | NDCG@10 | +0.003789 | [+0.001256, +0.006247] | 0.001998 |
+| PopularityRecommender | Recall@50 | +0.023221 | [+0.016946, +0.029900] | 0.000999 |
+| ItemCooccurrenceRecommender | Recall@50 | +0.020042 | [+0.014246, +0.026320] | 0.000999 |
+
+All four intervals exclude zero on this split. They capture variation across test users for a fixed set of fitted models. The smallest reportable p-value with this correction is 0.000999.
+
+#### Full Two-Stage training stability
+
+We retrained on the same temporal split with three seeds. The last column reports the mean and sample standard deviation across fits.
+
+| Metric | Seed 42 | Seed 43 | Seed 44 | Mean ± sample std |
+| --- | ---: | ---: | ---: | ---: |
+| Val NDCG@10 | 0.053146 | 0.052921 | 0.051342 | 0.052470 ± 0.000983 |
+| Test NDCG@10 | 0.037321 | 0.037397 | 0.035532 | 0.036750 ± 0.001056 |
+| Test Recall@50 | 0.120867 | 0.120024 | 0.121648 | 0.120846 ± 0.000812 |
+
+This command reproduces both tables locally without logging or promoting a model.
+
+```sh
+uv run python -m evals.recsys_uncertainty --interactions data/processed/interactions.parquet --repos data/processed/repos.parquet
+```
 
 ### Automated 5-Gate CI/CD Suite
 
 The [MLOps CI workflow](.github/workflows/mlops-ci.yml) runs five jobs on pushes and pull requests to the main branches.
 
-| Gate | What it verifies |
+| Gate | What it checks |
 | --- | --- |
-| `lint-type-unit` | Ruff checks the repository. mypy checks `shared/`, `services/`, and `evals/`. The non-Docker pytest suite reported **145 passed, 3 deselected**. |
+| `lint-type-unit` | Ruff checks the repository. mypy checks `shared/`, `services/`, and `evals/`. The non-Docker pytest suite reported **159 passed, 3 deselected**. |
 | `agent-trajectory-gate` | **25/25** deterministic LangGraph trajectories passed. They enforce the license allowlist, retry cap, and zero GitHub writes before approval. This job also tests the web client. |
 | `recsys-regression-gate` | **7,284** real interactions in a `k=4` activity core (92.3 KB including repo metadata, zero synthetic rows). Test NDCG@10 was **0.08388** for two-stage, **0.07689** for co-occurrence, and **0.04623** for popularity. |
 | `docker-sandbox-gate` | Three live Linux container tests cover a clean `uv` install, a dependency conflict, and outbound network isolation under `--network=none`. |
 | `web-build-gate` | Node 22 runs `npm ci`, `npx tsc --noEmit`, and the Next.js production build. |
 
+## Limitations
+
+- **Proxy offline objective.** Watch and fork events measure developer interest across GitHub. We have no human-labeled evaluation of whether a library fits a specific prompt and codebase.
+- **Single-day snapshot.** The offline benchmark covers one 24-hour GH Archive window on 2025-05-01. Absolute NDCG@10 scores are modest, as is typical with sparse implicit feedback over a large catalog. The intervals cannot tell us how results vary across days.
+- **Scope of sandbox checks.** The agent checks the license allowlist, then Docker checks dependency resolution, installation, and an air-gapped import. The smoke script comes from a template or an LLM. A passing import does not establish that the library works as the RFC claims.
+- **Limited online bandit traffic.** Unit tests and local runs exercise LinUCB updates. We have no production team traffic to measure their effect on recommendations.
+
 ## Key Engineering Decisions
 
-- **Deterministic verification.** Phase A uses `uv` to resolve the candidate against the target dependencies and install it in an ephemeral environment. Phase B mounts that environment read-only and runs the smoke test with `--network=none`, measuring import latency and peak RSS. The pure-Python `critic_router` requires an allowed license, a clean resolution, and a passing smoke test. Each failure sends `sandbox_fail` with reward `-1.0` before trying the next candidate within the retry limit.
+- **Sandbox checks.** Phase A uses `uv` to resolve the candidate against the target dependencies and install it in an ephemeral environment. Phase B mounts that environment read-only and runs the smoke test with `--network=none`, measuring import latency and peak RSS. Each container wait has a 120-second default timeout. The pure-Python `critic_router` requires an allowed license, a clean resolution, and a passing smoke test. Each failure, including a timeout, sends `sandbox_fail` with reward `-1.0` before trying the next candidate within the retry limit.
 - **Durable approval and idempotent retries.** A LangGraph 1.x `interrupt()` presents the draft and sandbox reports for review. SQLite checkpoints preserve that decision point across server restarts. Revision returns to drafting. Only approval reaches the GitHub publishing `task()`, whose checkpointed result lets a feedback retry reuse the issue URL.
 - **Online learning and shadow scoring.** LinUCB shares the ranker’s ten features (`d=10`). Each sandbox failure, approval, or rejection updates its state in a SQLite WAL transaction. An optional Challenger scores the same request after the response is sent and records Kendall’s tau-b and top-five overlap (Jaccard).
 - **Promotion on real data.** MLflow rejected `candidate_v1` at **0.04241** validation NDCG@10. Its retriever saw only the earlier `train_base` window and missed recent activity. Refitting Stage 1 through the end of training and combining two-tower, co-occurrence, and popularity candidates with reciprocal rank fusion (RRF) earned Champion at **0.05315** validation / **0.03732** test NDCG@10. The benchmark pins a pre-drop-off archive day with observed repository metadata. Ingestion aborts an hour if malformed candidate events exceed 5%.
@@ -101,7 +135,7 @@ npm run dev
 
 Open the [live workspace](http://127.0.0.1:3000), enter a target GitHub URL or local path and the capability you need, then select **Run pipeline**. A passing candidate opens an RFC for review. Approving in dry-run mode writes the draft to `data/rfc_outbox/`.
 
-### 5. Verify the pipeline and inspect telemetry
+### 5. Test the pipeline and inspect telemetry
 
 Run these checks from the repository root. The regression command uses the two checked-in Parquet files.
 

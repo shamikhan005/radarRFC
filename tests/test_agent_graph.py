@@ -195,8 +195,18 @@ def test_new_request_on_finished_thread_has_fresh_state():
     assert len(deps.github.calls) == 1
 
 
-def test_critic_recovers_with_next_candidate():
-    reports = [report(FIRST, dependency_conflict=True), report(SECOND)]
+@pytest.mark.parametrize(
+    "failure",
+    [
+        report(FIRST, dependency_conflict=True),
+        report(FIRST, smoke_test_passed=False).model_copy(
+            update={"exit_code": 124, "raw_logs": "[resolve] Sandbox timeout (7s)"}
+        ),
+    ],
+    ids=["conflict", "uv-timeout"],
+)
+def test_critic_recovers_with_next_candidate(failure):
+    reports = [failure, report(SECOND)]
     graph, deps = pipeline([FIRST, SECOND], reports)
     state = graph.invoke(INPUT, CONFIG)
 

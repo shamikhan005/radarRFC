@@ -20,16 +20,16 @@ HYBRID = "Stage-1 Hybrid"
 FULL = "Full Two-Stage (Two-Tower + LightGBM)"
 
 
-def evaluate(
-    model: TwoStageRecommender, train: pd.DataFrame, val: pd.DataFrame, test: pd.DataFrame
-) -> dict[str, dict[str, float]]:
-    truths = {
-        name: window.groupby("user_id")["repo_full_name"].agg(set).to_dict()
-        for name, window in (("val", val), ("test", test))
-    }
-    users = set(truths["val"]) | set(truths["test"])
+def evaluation_rankings(
+    model: TwoStageRecommender,
+    train: pd.DataFrame,
+    users: set[str],
+    *,
+    include_baselines: bool = True,
+) -> dict[str, dict[str, list[str]]]:
+    """Rank the held-out users with the frozen model and train-only baselines."""
     predictions: dict[str, dict[str, list[str]]] = {}
-    for baseline in BASELINES:
+    for baseline in BASELINES if include_baselines else ():
         fitted = baseline()
         fitted.fit(train)
         predictions[baseline.__name__] = {user: fitted.recommend(user, 100) for user in users}
@@ -50,6 +50,18 @@ def evaluate(
                 cold = candidates, ranked
         predictions[HYBRID][user] = candidates[:100]
         predictions[FULL][user] = ranked
+    return predictions
+
+
+def evaluation_truth(window: pd.DataFrame) -> dict[str, set[str]]:
+    return window.groupby("user_id")["repo_full_name"].agg(set).to_dict()
+
+
+def evaluate(
+    model: TwoStageRecommender, train: pd.DataFrame, val: pd.DataFrame, test: pd.DataFrame
+) -> dict[str, dict[str, float]]:
+    truths = {"val": evaluation_truth(val), "test": evaluation_truth(test)}
+    predictions = evaluation_rankings(model, train, truths["val"].keys() | truths["test"].keys())
     comparison = {}
     for method, rankings in predictions.items():
         metrics = {}

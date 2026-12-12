@@ -2,10 +2,11 @@ import io
 import json
 import math
 import tarfile
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 
 import docker
 from docker.types import LogConfig
+from requests.exceptions import Timeout
 
 from shared.schemas import CandidateItem, SandboxReport, TargetRepoProfile
 
@@ -73,6 +74,8 @@ class DockerSandboxRunner:
     def __init__(
         self, client: docker.DockerClient | None = None, *, image: str = IMAGE, timeout: int = 120
     ) -> None:
+        if timeout <= 0 or not math.isfinite(timeout):
+            raise ValueError("Sandbox timeout must be finite and positive")
         self.client = client
         self.image = image
         self.timeout = timeout
@@ -104,13 +107,22 @@ class DockerSandboxRunner:
             tmpfs={"/tmp": "size=256m"},
             log_config=LogConfig(type="json-file", config={"max-size": "1m", "max-file": "1"}),
         )
+        timed_out = False
         try:
             if inputs is not None and not container.put_archive(INPUTS, inputs):
                 raise RuntimeError("Could not stage sandbox inputs")
             container.start()
             status = container.wait(timeout=self.timeout)["StatusCode"]
             return status, container.logs().decode("utf-8", errors="replace")
+        except (TimeoutError, Timeout):
+            timed_out = True
+            raise
         finally:
+            if timed_out:
+                # The process may have exited between Docker's wait timeout and kill.
+                # Force removal is still required if the daemon rejects the kill.
+                with suppress(docker.errors.DockerException, OSError):
+                    container.kill()
             container.remove(force=True)
 
     def validate(
@@ -193,6 +205,10 @@ class DockerSandboxRunner:
                             report.dependency_conflict = True
                             report.conflict_log = logs.strip() or f"uv pip compile exited {status}"
                         break
+        except (TimeoutError, Timeout) as exc:
+            report.raw_logs += f"[{stage}] Sandbox timeout ({self.timeout}s): {exc}"
+            report.smoke_test_passed = False
+            report.exit_code = 124
         except (
             docker.errors.DockerException,
             OSError,
